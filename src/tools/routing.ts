@@ -6,6 +6,93 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
 export function registerRoutingTools(server: McpServer, callKicadScript: Function) {
+  // Delete copper pour zone(s) — replaces hand-editing the .kicad_pcb
+  server.tool(
+    "delete_zone",
+    "Delete copper pour zone(s), selected by id (UUID), index (from query_zones order), net (all zones on that net), or all=true. Auto-saved. Replaces hand-editing the .kicad_pcb.",
+    {
+      id: z.string().optional().describe("Zone UUID"),
+      index: z.number().optional().describe("Zone index in query_zones order"),
+      net: z.string().optional().describe("Delete all zones on this net"),
+      all: z.boolean().optional().describe("Delete every zone on the board"),
+    },
+    async (args: any) => {
+      const result = await callKicadScript("delete_zone", args);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    },
+  );
+
+  // Chain N components in order (e.g. addressable-LED strip DOUT->DIN)
+  server.tool(
+    "chain_components",
+    "Chain N components in order: refs[i].fromPad -> refs[i+1].toPad, one net per link. Collapses thousands of batch_connect entries (e.g. an LED strip: pass refs in serpentine order, fromPad='DOUT', toPad='DIN'). Order is the caller's. Auto-saved.",
+    {
+      refs: z
+        .array(z.string())
+        .describe("Component references in chain order, e.g. ['D1','D2','D3',...]"),
+      fromPad: z.string().describe("Output pad name on each part, e.g. 'DOUT'"),
+      toPad: z.string().describe("Input pad name on the next part, e.g. 'DIN'"),
+      netPrefix: z.string().optional().describe("Net-name prefix for the link nets (default 'CHAIN')"),
+    },
+    async (args: any) => {
+      const result = await callKicadScript("chain_components", args);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "highlight_net",
+    "Return a net's copper geometry (track segments, vias, pads) + bounding box + total length, so you can see where a signal goes. Pass the returned bbox to get_board_2d_view(region=bbox) for a visual. Read-only.",
+    {
+      net: z.string().describe("Net name to inspect"),
+    },
+    async (args: any) => {
+      const result = await callKicadScript("highlight_net", args);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "get_trace_length",
+    "Report routed copper length (mm) per net — sum of track/via segments. Read-only. Pass 'nets' to filter, else all nets with copper. Use for length-matching.",
+    {
+      nets: z.array(z.string()).optional().describe("Net names to report (omit for all routed nets)"),
+    },
+    async (args: any) => {
+      const result = await callKicadScript("get_trace_length", args);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "match_lengths",
+    "Compare a group of nets against the longest (or a target) and report how much each must grow to match within tolerance. Report-only — grow short nets (meanders) or re-route; does not auto-insert meanders.",
+    {
+      nets: z.array(z.string()).describe("Net names to length-match (>=2)"),
+      targetMm: z.number().optional().describe("Target length mm (default: the longest net)"),
+      toleranceMm: z.number().optional().describe("Match tolerance mm (default 0.1)"),
+    },
+    async (args: any) => {
+      const result = await callKicadScript("match_lengths", args);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "add_test_points",
+    "Place a test via on each requested net (a probeable point) near an existing pad of that net. Run run_drc afterward to confirm clearances. Auto-saved.",
+    {
+      nets: z.array(z.string()).describe("Net names to add test points to"),
+      testOffsetMm: z.number().optional().describe("Offset from the reference pad, mm (default 2.5)"),
+      diameter: z.number().optional().describe("Test via diameter mm (default 0.9)"),
+      drill: z.number().optional().describe("Test via drill mm (default 0.4)"),
+    },
+    async (args: any) => {
+      const result = await callKicadScript("add_test_points", args);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    },
+  );
+
   // Add net tool
   server.tool(
     "add_net",

@@ -16,6 +16,21 @@ type CommandFunction = (command: string, params: Record<string, unknown>) => Pro
  * @param callKicadScript Function to call KiCAD script commands
  */
 export function registerComponentTools(server: McpServer, callKicadScript: CommandFunction): void {
+  // Silkscreen cleanup: move refdes above each part (reduces silk-over-pad).
+  server.tool(
+    "autoplace_silkscreen",
+    "Move each footprint's reference designator to a clean offset above the part (reduces silk-over-pad, a top DFM rejection reason). Optional text height / refs filter. Heuristic cleanup — run run_dfm after. Auto-saved.",
+    {
+      gapMm: z.number().optional().describe("Gap above the part's bounding box, mm (default 0.5)"),
+      textHeightMm: z.number().optional().describe("Set refdes text height mm (optional)"),
+      refs: z.array(z.string()).optional().describe("Only these references (default: all)"),
+    },
+    async (args: any) => {
+      const result = await callKicadScript("autoplace_silkscreen", args);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    },
+  );
+
   logger.info("Registering component management tools");
 
   // ------------------------------------------------------
@@ -651,51 +666,51 @@ export function registerComponentTools(server: McpServer, callKicadScript: Comma
   // ------------------------------------------------------
   server.tool(
     "place_component_array",
-    "Place a rectangular grid array of identical components on the PCB with configurable row/column spacing.",
+    "Step-and-repeat placement of identical components: a GRID (rows×columns with row/column spacing) or a CIRCULAR/arc pattern (center, radius, angleStep). Grid count defaults to rows×columns.",
     {
-      componentId: z.string().describe("Component identifier"),
-      startPosition: z
-        .object({
-          x: z.number(),
-          y: z.number(),
-          unit: z.enum(["mm", "inch", "mil"]),
-        })
-        .describe("Starting position"),
-      rows: z.number().describe("Number of rows"),
-      columns: z.number().describe("Number of columns"),
-      rowSpacing: z.number().describe("Spacing between rows"),
-      columnSpacing: z.number().describe("Spacing between columns"),
-      startReference: z.string().optional().describe("Starting reference (e.g., 'R1')"),
+      componentId: z.string().describe("Component identifier (symbol lib id)"),
+      pattern: z.enum(["grid", "circular"]).optional().describe("Array pattern (default: grid)"),
+      count: z
+        .number()
+        .optional()
+        .describe("Number of parts (grid defaults to rows×columns; required for circular)"),
       footprint: z.string().optional().describe("Footprint name"),
       value: z.string().optional().describe("Component value"),
-      rotation: z.number().optional().describe("Rotation in degrees"),
+      startReference: z
+        .string()
+        .optional()
+        .describe("Starting reference e.g. 'D1' (its prefix is reused, numbered up)"),
+      referencePrefix: z
+        .string()
+        .optional()
+        .describe("Reference prefix e.g. 'D' (alternative to startReference)"),
+      layer: z.string().optional().describe("Placement layer (default F.Cu)"),
+      // --- grid pattern ---
+      startPosition: z
+        .object({ x: z.number(), y: z.number(), unit: z.enum(["mm", "inch", "mil"]) })
+        .optional()
+        .describe("Grid: position of the first component"),
+      rows: z.number().optional().describe("Grid: number of rows"),
+      columns: z.number().optional().describe("Grid: number of columns"),
+      rowSpacing: z.number().optional().describe("Grid: spacing between rows (Y)"),
+      columnSpacing: z.number().optional().describe("Grid: spacing between columns (X)"),
+      rotation: z.number().optional().describe("Grid: component rotation in degrees"),
+      // --- circular pattern ---
+      center: z
+        .object({ x: z.number(), y: z.number(), unit: z.enum(["mm", "inch", "mil"]) })
+        .optional()
+        .describe("Circular: center point"),
+      radius: z.number().optional().describe("Circular: radius in mm"),
+      angleStart: z.number().optional().describe("Circular: starting angle in degrees"),
+      angleStep: z.number().optional().describe("Circular: angle between parts in degrees"),
+      rotationOffset: z
+        .number()
+        .optional()
+        .describe("Circular: per-part rotation offset in degrees"),
     },
-    async ({
-      componentId,
-      startPosition,
-      rows,
-      columns,
-      rowSpacing,
-      columnSpacing,
-      startReference,
-      footprint,
-      value,
-      rotation,
-    }) => {
-      logger.debug(`Placing component array: ${rows}x${columns} of ${componentId}`);
-      const result = await callKicadScript("place_component_array", {
-        componentId,
-        startPosition,
-        rows,
-        columns,
-        rowSpacing,
-        columnSpacing,
-        startReference,
-        footprint,
-        value,
-        rotation,
-      });
-
+    async (args) => {
+      logger.debug(`Placing component array: ${JSON.stringify(args)}`);
+      const result = await callKicadScript("place_component_array", args);
       return {
         content: [
           {

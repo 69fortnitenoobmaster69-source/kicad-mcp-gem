@@ -734,14 +734,50 @@ class FreeroutingCommands:
                 "errorDetails": str(e),
             }
 
+        stripped_wiring = False
+        if not params.get("includeWiring", True):
+            try:
+                with open(output_path, "r", encoding="utf-8") as f:
+                    dsn_text = f.read()
+                new_text = self._strip_wiring_block(dsn_text)
+                if new_text != dsn_text:
+                    with open(output_path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
+                    stripped_wiring = True
+            except Exception as e:
+                logger.warning(f"Could not strip (wiring) block from DSN: {e}")
+
         file_size = os.path.getsize(output_path) if os.path.isfile(output_path) else 0
         return {
             "success": True,
             "message": f"Exported DSN to {output_path}",
             "path": output_path,
             "size_bytes": file_size,
+            "wiringStripped": stripped_wiring,
             "netClasses": netclass_report,
         }
+
+    @staticmethod
+    def _strip_wiring_block(text: str) -> str:
+        """Remove the top-level ``(wiring ...)`` s-expression from a Specctra DSN
+        so a re-route starts clean (re-routing WITH existing wiring rips up good
+        routing — 4 -> 17 unrouted on NanoV1). Paren-balanced; rest untouched."""
+        idx = text.find("(wiring")
+        if idx == -1:
+            return text
+        depth = 0
+        i = idx
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[:idx] + text[i + 1:]
+            i += 1
+        return text
 
     def _board_net_names(self) -> List[str]:
         """All net names currently on the loaded board (same enumeration as

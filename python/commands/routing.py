@@ -1121,6 +1121,296 @@ class RoutingCommands:
                 "errorDetails": str(e),
             }
 
+    def delete_zone(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Delete copper pour zone(s). Select by ``id`` (UUID), ``index``,
+        ``net`` (all zones on that net), or ``all: true``. Replaces hand-editing
+        the .kicad_pcb. Auto-saved."""
+        try:
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            zones = list(self.board.Zones())
+            zid = params.get("id")
+            index = params.get("index")
+            net = params.get("net")
+            if params.get("all"):
+                targets = list(zones)
+            elif zid is not None:
+                targets = [z for z in zones if z.m_Uuid.AsString() == zid]
+            elif index is not None:
+                i = int(index)
+                targets = [zones[i]] if 0 <= i < len(zones) else []
+            elif net is not None:
+                targets = [z for z in zones if z.GetNetname() == net]
+            else:
+                return {"success": False, "message": "No selector",
+                        "errorDetails": "Provide one of: id, index, net, or all=true"}
+            if not targets:
+                return {"success": False, "message": "No matching zone",
+                        "errorDetails": "Nothing matched the selector"}
+            removed = []
+            for z in targets:
+                try:
+                    layer = self.board.GetLayerName(z.GetLayer())
+                except Exception:
+                    layer = None
+                removed.append({"net": z.GetNetname(), "layer": layer,
+                                "id": z.m_Uuid.AsString()})
+                self.board.Remove(z)
+            return {"success": True, "removed": len(removed), "removedZones": removed,
+                    "remaining": len(list(self.board.Zones()))}
+        except Exception as e:
+            logger.error(f"delete_zone failed: {e}")
+            return {"success": False, "message": "delete_zone failed", "errorDetails": str(e)}
+
+    def remove_layer(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Reduce the copper stackup to ``copperLayerCount`` (even, >=2), e.g. 2
+        to convert a 4-layer board back to 2 layers. Replaces hand-editing the
+        layer table. Auto-saved."""
+        try:
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            target = params.get("copperLayerCount")
+            if target is None:
+                return {"success": False, "message": "Missing copperLayerCount",
+                        "errorDetails": "Provide the target copper layer count, e.g. 2"}
+            target = int(target)
+            if target < 2 or target % 2 != 0:
+                return {"success": False, "message": "Invalid copperLayerCount",
+                        "errorDetails": "Must be an even number >= 2"}
+            before = self.board.GetCopperLayerCount()
+            self.board.SetCopperLayerCount(target)
+            return {"success": True, "copperLayerCountBefore": before,
+                    "copperLayerCount": self.board.GetCopperLayerCount()}
+        except Exception as e:
+            logger.error(f"remove_layer failed: {e}")
+            return {"success": False, "message": "remove_layer failed", "errorDetails": str(e)}
+
+    def chain_components(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Chain N components in order: ``refs[i].fromPad`` -> ``refs[i+1].toPad``,
+        creating one net per link. Collapses thousands of batch_connect entries into
+        one call (e.g. an LED strip: refs in serpentine order, fromPad='DOUT',
+        toPad='DIN'). Order is the caller's — refs are chained as given. Auto-saved."""
+        try:
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            refs = params.get("refs")
+            from_pad = params.get("fromPad")
+            to_pad = params.get("toPad")
+            if not refs or len(refs) < 2 or not from_pad or not to_pad:
+                return {"success": False, "message": "Missing parameters",
+                        "errorDetails": "refs (>=2, in chain order), fromPad, and toPad are required"}
+            net_prefix = params.get("netPrefix", "CHAIN")
+
+            # Resolve every footprint up front so we fail before mutating anything.
+            fps = {}
+            for ref in refs:
+                fp = self.board.FindFootprintByReference(ref)
+                if not fp:
+                    return {"success": False, "message": "Component not found",
+                            "errorDetails": f"No footprint with reference '{ref}'"}
+                fps[ref] = fp
+
+            def find_pad(fp, name):
+                for pad in fp.Pads():
+                    if pad.GetPadName() == str(name):
+                        return pad
+                return None
+
+            netinfo = self.board.GetNetInfo()
+            links = []
+            for i in range(len(refs) - 1):
+                a_ref, b_ref = refs[i], refs[i + 1]
+                a_pad = find_pad(fps[a_ref], from_pad)
+                b_pad = find_pad(fps[b_ref], to_pad)
+                if a_pad is None:
+                    return {"success": False, "message": "Pad not found",
+                            "errorDetails": f"{a_ref} has no pad '{from_pad}'"}
+                if b_pad is None:
+                    return {"success": False, "message": "Pad not found",
+                            "errorDetails": f"{b_ref} has no pad '{to_pad}'"}
+                net_name = f"{net_prefix}{i + 1}"
+                nets_map = netinfo.NetsByName()
+                if nets_map.has_key(net_name):
+                    net = nets_map[net_name]
+                else:
+                    net = pcbnew.NETINFO_ITEM(self.board, net_name)
+                    self.board.Add(net)
+                a_pad.SetNet(net)
+                b_pad.SetNet(net)
+                links.append({"net": net_name,
+                              "from": f"{a_ref}.{from_pad}", "to": f"{b_ref}.{to_pad}"})
+
+            return {"success": True, "links": len(links), "chain": links}
+        except Exception as e:
+            logger.error(f"chain_components failed: {e}")
+            return {"success": False, "message": "chain_components failed", "errorDetails": str(e)}
+
+    def add_test_points(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Place a test via on each requested net (a probeable point), near an
+        existing pad of that net, offset by ``testOffsetMm``. Run run_drc after to
+        confirm clearances (move any that are flagged). Auto-saved."""
+        try:
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            nets = params.get("nets")
+            if not nets:
+                return {"success": False, "message": "Missing nets",
+                        "errorDetails": "'nets' (list of net names) is required"}
+            offset = int(pcbnew.FromMM(float(params.get("testOffsetMm", 2.5))))
+            dia = int(pcbnew.FromMM(float(params.get("diameter", 0.9))))
+            drill = int(pcbnew.FromMM(float(params.get("drill", 0.4))))
+            netinfo = self.board.GetNetInfo()
+            nets_map = netinfo.NetsByName()
+            f_cu, b_cu = self.board.GetLayerID("F.Cu"), self.board.GetLayerID("B.Cu")
+
+            pad_of = {}
+            for fp in self.board.GetFootprints():
+                for pad in fp.Pads():
+                    n = pad.GetNetname()
+                    if n in nets and n not in pad_of:
+                        pad_of[n] = pad.GetPosition()
+
+            placed, skipped = [], []
+            for n in nets:
+                if n not in pad_of:
+                    skipped.append({"net": n, "reason": "no pad found on this net"})
+                    continue
+                if not nets_map.has_key(n):
+                    skipped.append({"net": n, "reason": "net not found on board"})
+                    continue
+                p = pad_of[n]
+                via = pcbnew.PCB_VIA(self.board)
+                via.SetPosition(pcbnew.VECTOR2I(p.x + offset, p.y))
+                via.SetWidth(dia)
+                via.SetDrill(drill)
+                via.SetLayerPair(f_cu, b_cu)
+                via.SetNet(nets_map[n])
+                self.board.Add(via)
+                placed.append({"net": n, "diameterMm": round(dia / 1e6, 3),
+                               "pos": {"x": round((p.x + offset) / 1e6, 3), "y": round(p.y / 1e6, 3)}})
+
+            return {"success": True, "placed": len(placed), "testPoints": placed, "skipped": skipped,
+                    "note": "Test vias placed near an existing pad of each net. Run run_drc to confirm clearances."}
+        except Exception as e:
+            logger.error(f"add_test_points failed: {e}")
+            return {"success": False, "message": "add_test_points failed", "errorDetails": str(e)}
+
+    def highlight_net(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Return a net's copper geometry (track segments, vias, pads) + bounding box
+        + total length, so you can 'see' where a signal goes — then pass ``bbox`` to
+        get_board_2d_view(region=bbox) for a visual. Read-only."""
+        try:
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            net = params.get("net")
+            if not net:
+                return {"success": False, "message": "Missing net",
+                        "errorDetails": "'net' name is required"}
+            segs, vias, pads = [], [], []
+            total = 0.0
+            bb = [1e18, 1e18, -1e18, -1e18]
+
+            def upd(x, y):
+                bb[0] = min(bb[0], x); bb[1] = min(bb[1], y)
+                bb[2] = max(bb[2], x); bb[3] = max(bb[3], y)
+
+            for trk in self.board.GetTracks():
+                if trk.GetNetname() != net:
+                    continue
+                if isinstance(trk, pcbnew.PCB_VIA):
+                    p = trk.GetPosition()
+                    vias.append({"x": round(p.x / 1e6, 3), "y": round(p.y / 1e6, 3)})
+                    upd(p.x, p.y)
+                else:
+                    s, e = trk.GetStart(), trk.GetEnd()
+                    segs.append({"from": {"x": round(s.x / 1e6, 3), "y": round(s.y / 1e6, 3)},
+                                 "to": {"x": round(e.x / 1e6, 3), "y": round(e.y / 1e6, 3)},
+                                 "layer": self.board.GetLayerName(trk.GetLayer())})
+                    try:
+                        total += trk.GetLength()
+                    except Exception:
+                        pass
+                    upd(s.x, s.y); upd(e.x, e.y)
+            for fp in self.board.GetFootprints():
+                for pad in fp.Pads():
+                    if pad.GetNetname() == net:
+                        p = pad.GetPosition()
+                        pads.append({"ref": fp.GetReference(), "pad": pad.GetPadName(),
+                                     "x": round(p.x / 1e6, 3), "y": round(p.y / 1e6, 3)})
+                        upd(p.x, p.y)
+            bbox = None
+            if bb[2] > -1e17:
+                bbox = [round(bb[0] / 1e6, 3), round(bb[1] / 1e6, 3),
+                        round(bb[2] / 1e6, 3), round(bb[3] / 1e6, 3)]
+            return {"success": True, "net": net, "bbox": bbox, "lengthMm": round(total / 1e6, 4),
+                    "segmentCount": len(segs), "viaCount": len(vias), "padCount": len(pads),
+                    "segments": segs[:500], "vias": vias, "pads": pads,
+                    "note": "Net copper geometry. Pass bbox to get_board_2d_view(region=bbox) for a visual."}
+        except Exception as e:
+            logger.error(f"highlight_net failed: {e}")
+            return {"success": False, "message": "highlight_net failed", "errorDetails": str(e)}
+
+    def get_trace_length(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Report routed copper length (mm) per net — sum of track/via segments.
+        Read-only. Pass ``nets`` to filter, else all nets that have copper."""
+        try:
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            nets = params.get("nets")
+            nets_set = set(nets) if nets else None
+            by_net = {}
+            for trk in self.board.GetTracks():
+                nm = trk.GetNetname()
+                if not nm or (nets_set is not None and nm not in nets_set):
+                    continue
+                try:
+                    length = trk.GetLength()
+                except Exception:
+                    length = 0
+                by_net[nm] = by_net.get(nm, 0.0) + length
+            rows = [{"net": n, "lengthMm": round(v / 1e6, 4)} for n, v in sorted(by_net.items())]
+            return {"success": True, "count": len(rows), "nets": rows}
+        except Exception as e:
+            logger.error(f"get_trace_length failed: {e}")
+            return {"success": False, "message": "get_trace_length failed", "errorDetails": str(e)}
+
+    def match_lengths(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Compare a group of nets against the longest (or a target) and report how
+        much each must grow to match within tolerance. Report-only — does NOT
+        auto-insert meanders; grow the short nets or re-route."""
+        try:
+            nets = params.get("nets")
+            if not nets or len(nets) < 2:
+                return {"success": False, "message": "Need >=2 nets",
+                        "errorDetails": "Provide 'nets' with at least 2 net names"}
+            tol = float(params.get("toleranceMm", 0.1))
+            lr = self.get_trace_length({"nets": nets})
+            if not lr.get("success"):
+                return lr
+            lengths = {d["net"]: d["lengthMm"] for d in lr["nets"]}
+            for n in nets:
+                lengths.setdefault(n, 0.0)
+            target = float(params["targetMm"]) if params.get("targetMm") is not None \
+                else max(lengths.values())
+            rows = []
+            for n in nets:
+                length = lengths[n]
+                delta = round(target - length, 4)
+                rows.append({"net": n, "lengthMm": length, "addMm": max(delta, 0.0),
+                             "matched": abs(delta) <= tol})
+            return {"success": True, "targetMm": round(target, 4), "toleranceMm": tol,
+                    "allMatched": all(r["matched"] for r in rows), "nets": rows,
+                    "note": "Report only — grow shorter nets by 'addMm' (add meanders) or re-route."}
+        except Exception as e:
+            logger.error(f"match_lengths failed: {e}")
+            return {"success": False, "message": "match_lengths failed", "errorDetails": str(e)}
+
     def modify_trace(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Modify properties of an existing trace
 

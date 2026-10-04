@@ -523,6 +523,761 @@ class DesignRuleCommands:
         dy = max(0, max(box1.GetTop() - box2.GetBottom(), box2.GetTop() - box1.GetBottom()))
         return math.hypot(dx, dy)
 
+    # ------------------------------------------------------------------
+    # Routing pre-flight + connectivity oracles (added for AI routing)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _pt_seg_dist_nm(px, py, ax, ay, bx, by) -> float:
+        """Distance (nm) from point (px,py) to segment (ax,ay)-(bx,by)."""
+        dx, dy = bx - ax, by - ay
+        if dx == 0 and dy == 0:
+            return math.hypot(px - ax, py - ay)
+        t = ((px - ax) * dx + (py - ay) * dy) / float(dx * dx + dy * dy)
+        t = max(0.0, min(1.0, t))
+        return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+    @classmethod
+    def _seg_seg_dist_nm(cls, a1, a2, b1, b2) -> float:
+        """Minimum distance (nm) between segment a1-a2 and segment b1-b2.
+
+        Returns 0 if they intersect. a*/b* are (x,y) tuples in nm.
+        """
+        def ccw(p, q, r):
+            return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        d1, d2 = ccw(b1, b2, a1), ccw(b1, b2, a2)
+        d3, d4 = ccw(a1, a2, b1), ccw(a1, a2, b2)
+        if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)):
+            return 0.0
+        return min(
+            cls._pt_seg_dist_nm(a1[0], a1[1], b1[0], b1[1], b2[0], b2[1]),
+            cls._pt_seg_dist_nm(a2[0], a2[1], b1[0], b1[1], b2[0], b2[1]),
+            cls._pt_seg_dist_nm(b1[0], b1[1], a1[0], a1[1], a2[0], a2[1]),
+            cls._pt_seg_dist_nm(b2[0], b2[1], a1[0], a1[1], a2[0], a2[1]),
+        )
+
+    @staticmethod
+    def _item_radius_nm(item) -> float:
+        """Conservative bounding radius (nm) — half the bbox diagonal."""
+        try:
+            bb = item.GetBoundingBox()
+            return math.hypot(bb.GetWidth(), bb.GetHeight()) / 2.0
+        except Exception:
+            return 0.0
+
+    def _point_from(self, spec, default_unit="mm"):
+        """(x_nm, y_nm) from a {x,y,unit} spec using pcbnew.FromMM etc."""
+        import pcbnew
+        unit = (spec.get("unit") or default_unit).lower()
+        x, y = float(spec["x"]), float(spec["y"])
+        if unit == "mm":
+            return pcbnew.FromMM(x), pcbnew.FromMM(y)
+        if unit == "inch":
+            return pcbnew.FromMils(x * 1000), pcbnew.FromMils(y * 1000)
+        return pcbnew.FromMils(x), pcbnew.FromMils(y)  # mil
+
+    def _required_clearance_nm(self, params):
+        """Clearance (nm): explicit param (mm) else board min clearance."""
+        import pcbnew
+        c = params.get("clearance")
+        if c is not None:
+            return pcbnew.FromMM(float(c))
+        try:
+            return self.board.GetDesignSettings().m_MinClearance
+        except Exception:
+            return pcbnew.FromMM(0.2)
+
+    def check_route_path(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Pre-flight a proposed trace: would a segment of the given width on the
+        given layer collide with existing copper of *other* nets?
+
+        Returns collides + the offending items and the nearest gap, WITHOUT
+        modifying the board. Geometry uses centerline distance minus half-widths
+        (item shapes approximated by their bounding radius — conservative on
+        item size). Run this before route_trace to stop the fine-pitch shorts.
+        """
+        try:
+            import pcbnew
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            a = self._point_from(params["start"])
+            b = self._point_from(params["end"])
+            width_nm = pcbnew.FromMM(float(params.get("width", 0.25)))
+            net = params.get("net")
+            req = self._required_clearance_nm(params)
+            layer_name = params.get("layer", "F.Cu")
+            try:
+                layer_id = self.board.GetLayerID(layer_name)
+            except Exception:
+                layer_id = pcbnew.F_Cu if layer_name == "F.Cu" else pcbnew.B_Cu
+
+            hits = []
+
+            def consider(kind, ref, other_net, gap_nm, pos_nm):
+                if gap_nm < req:
+                    hits.append({
+                        "type": kind, "ref": ref, "net": other_net,
+                        "gapMm": round(gap_nm / 1e6, 4),
+                        "pos": {"x": round(pos_nm[0] / 1e6, 3), "y": round(pos_nm[1] / 1e6, 3)},
+                    })
+
+            for trk in self.board.GetTracks():
+                if net is not None and trk.GetNetname() == net:
+                    continue
+                is_via = isinstance(trk, pcbnew.PCB_VIA)
+                if not is_via and trk.GetLayer() != layer_id:
+                    continue
+                if is_via and not trk.IsOnLayer(layer_id):
+                    continue
+                if is_via:
+                    p = trk.GetPosition()
+                    # PCB_VIA.GetWidth() needs a layer arg in KiCad 10; use bbox radius.
+                    gap = self._pt_seg_dist_nm(p.x, p.y, a[0], a[1], b[0], b[1]) \
+                        - self._item_radius_nm(trk) - width_nm / 2.0
+                    consider("via", None, trk.GetNetname(), gap, (p.x, p.y))
+                else:
+                    s, e = trk.GetStart(), trk.GetEnd()
+                    gap = self._seg_seg_dist_nm((a[0], a[1]), (b[0], b[1]), (s.x, s.y), (e.x, e.y)) \
+                        - trk.GetWidth() / 2.0 - width_nm / 2.0
+                    consider("track", None, trk.GetNetname(), gap, (s.x, s.y))
+
+            for fp in self.board.GetFootprints():
+                for pad in fp.Pads():
+                    if net is not None and pad.GetNetname() == net:
+                        continue
+                    if not (pad.IsOnLayer(layer_id) or pad.GetAttribute() == pcbnew.PAD_ATTRIB_PTH
+                            or pad.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH):
+                        continue
+                    p = pad.GetPosition()
+                    gap = self._pt_seg_dist_nm(p.x, p.y, a[0], a[1], b[0], b[1]) \
+                        - self._item_radius_nm(pad) - width_nm / 2.0
+                    consider("pad", f"{fp.GetReference()}.{pad.GetPadName()}",
+                             pad.GetNetname(), gap, (p.x, p.y))
+
+            hits.sort(key=lambda h: h["gapMm"])
+            return {
+                "success": True,
+                "collides": len(hits) > 0,
+                "requiredClearanceMm": round(req / 1e6, 4),
+                "nearestGapMm": hits[0]["gapMm"] if hits else None,
+                "collisions": hits[:25],
+                "collisionCount": len(hits),
+            }
+        except Exception as e:
+            logger.error(f"check_route_path failed: {e}")
+            return {"success": False, "message": "check_route_path failed", "errorDetails": str(e)}
+
+    def can_place_via(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Pre-flight a via: is (x,y) clear of other-net copper AND any hole?
+
+        A via spans all copper layers, so this checks every layer. Holes (PTH/
+        NPTH pads, e.g. mounting pegs) block regardless of net. No board change.
+        """
+        try:
+            import pcbnew
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            cx, cy = self._point_from(params)
+            via_r = pcbnew.FromMM(float(params.get("diameter", 0.6))) / 2.0
+            net = params.get("net")
+            req = self._required_clearance_nm(params)
+            blockers = []
+
+            def consider(kind, ref, other_net, gap_nm, pos_nm, reason):
+                if gap_nm < req:
+                    blockers.append({
+                        "type": kind, "ref": ref, "net": other_net, "reason": reason,
+                        "gapMm": round(gap_nm / 1e6, 4),
+                        "pos": {"x": round(pos_nm[0] / 1e6, 3), "y": round(pos_nm[1] / 1e6, 3)},
+                    })
+
+            for trk in self.board.GetTracks():
+                if net is not None and trk.GetNetname() == net:
+                    continue
+                p = trk.GetPosition() if isinstance(trk, pcbnew.PCB_VIA) else None
+                if p is not None:
+                    gap = math.hypot(cx - p.x, cy - p.y) - via_r - self._item_radius_nm(trk)
+                    consider("via", None, trk.GetNetname(), gap, (p.x, p.y), "copper")
+                else:
+                    s, e = trk.GetStart(), trk.GetEnd()
+                    gap = self._pt_seg_dist_nm(cx, cy, s.x, s.y, e.x, e.y) - via_r - trk.GetWidth() / 2.0
+                    consider("track", None, trk.GetNetname(), gap, (s.x, s.y), "copper")
+
+            for fp in self.board.GetFootprints():
+                for pad in fp.Pads():
+                    is_hole = pad.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH)
+                    same_net = net is not None and pad.GetNetname() == net
+                    if same_net and not is_hole:
+                        continue  # own-net copper pad is fine; a hole never is
+                    p = pad.GetPosition()
+                    gap = math.hypot(cx - p.x, cy - p.y) - via_r - self._item_radius_nm(pad)
+                    consider("pad", f"{fp.GetReference()}.{pad.GetPadName()}",
+                             pad.GetNetname(), gap, (p.x, p.y),
+                             "hole" if is_hole else "copper")
+
+            blockers.sort(key=lambda h: h["gapMm"])
+            return {
+                "success": True,
+                "canPlace": len(blockers) == 0,
+                "requiredClearanceMm": round(req / 1e6, 4),
+                "nearestGapMm": blockers[0]["gapMm"] if blockers else None,
+                "blockers": blockers[:25],
+                "blockerCount": len(blockers),
+            }
+        except Exception as e:
+            logger.error(f"can_place_via failed: {e}")
+            return {"success": False, "message": "can_place_via failed", "errorDetails": str(e)}
+
+    def get_unconnected_items(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """The routing-completeness oracle: how many connections remain unrouted,
+        accounting for existing tracks AND filled zones.
+
+        Count comes from pcbnew connectivity (zone-aware, instant). The per-pad
+        item list comes from kicad-cli DRC's ``unconnected_items`` (authoritative)
+        unless detail=false. fullyRouted==True means the board is done.
+        """
+        try:
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            count = None
+            try:
+                self.board.BuildConnectivity()
+                count = int(self.board.GetConnectivity().GetUnconnectedCount(False))
+            except Exception as e:
+                logger.warning(f"GetUnconnectedCount failed: {e}")
+
+            items = []
+            detail_error = None
+            if params.get("detail", True):
+                import json
+                import subprocess
+                import tempfile
+                board_file = self.board.GetFileName()
+                kicad_cli = self._find_kicad_cli()
+                if not board_file or not os.path.exists(board_file):
+                    detail_error = "board not saved; per-item detail needs a saved .kicad_pcb"
+                elif not kicad_cli:
+                    detail_error = "kicad-cli not found; returning count only"
+                else:
+                    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
+                        out = tmp.name
+                    try:
+                        subprocess.run(
+                            [kicad_cli, "pcb", "drc", "--format", "json", "--output", out,
+                             "--units", "mm", board_file],
+                            capture_output=True, text=True, timeout=int(params.get("timeoutSec", 300)),
+                        )
+                        with open(out, "r", encoding="utf-8") as f:
+                            report = json.load(f)
+                        for v in report.get("unconnected_items", []):
+                            eps = [{"desc": it.get("description"),
+                                    "pos": it.get("pos")} for it in v.get("items", [])]
+                            items.append({"description": v.get("description"), "endpoints": eps})
+                    except Exception as e:
+                        detail_error = f"DRC detail failed: {e}"
+                    finally:
+                        try:
+                            os.unlink(out)
+                        except Exception:
+                            pass
+
+            effective = count if count is not None else len(items)
+            result = {
+                "success": True,
+                "unconnectedCount": effective,
+                "fullyRouted": effective == 0,
+                "items": items,
+            }
+            if detail_error:
+                result["detailNote"] = detail_error
+            return result
+        except Exception as e:
+            logger.error(f"get_unconnected_items failed: {e}")
+            return {"success": False, "message": "get_unconnected_items failed", "errorDetails": str(e)}
+
+    def get_free_space(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Keepout-aware free-space map: over a region, return the grid points where
+        a pad/via of ``probeDiameter`` fits clear of other-net copper AND holes on
+        the given layer. Use it to place power-injection pads etc. without probing.
+        """
+        try:
+            import pcbnew
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            region = params.get("region")
+            if not region or len(region) != 4:
+                return {"success": False, "message": "Missing region",
+                        "errorDetails": "region [x1,y1,x2,y2] in mm is required"}
+            x1, y1, x2, y2 = (float(v) for v in region)
+            x1, x2 = min(x1, x2), max(x1, x2)
+            y1, y2 = min(y1, y2), max(y1, y2)
+            grid = float(params.get("gridMm", 1.0))
+            probe_r = pcbnew.FromMM(float(params.get("probeDiameter", 0.6))) / 2.0
+            net = params.get("net")
+            req = self._required_clearance_nm(params)
+            layer_name = params.get("layer", "F.Cu")
+            try:
+                layer_id = self.board.GetLayerID(layer_name)
+            except Exception:
+                layer_id = pcbnew.F_Cu if layer_name == "F.Cu" else pcbnew.B_Cu
+
+            nx = int((x2 - x1) / grid) + 1
+            ny = int((y2 - y1) / grid) + 1
+            if nx * ny > 4000:
+                return {"success": False, "message": "Grid too fine",
+                        "errorDetails": f"{nx*ny} points > 4000; raise gridMm or shrink region"}
+
+            # Gather obstacles once.
+            obs = []
+            for trk in self.board.GetTracks():
+                onet = trk.GetNetname()
+                if isinstance(trk, pcbnew.PCB_VIA):
+                    p = trk.GetPosition()
+                    obs.append({"kind": "pt", "x": p.x, "y": p.y,
+                                "r": self._item_radius_nm(trk), "net": onet, "hole": False})
+                elif trk.GetLayer() == layer_id:
+                    s, e = trk.GetStart(), trk.GetEnd()
+                    obs.append({"kind": "seg", "seg": (s.x, s.y, e.x, e.y),
+                                "r": trk.GetWidth() / 2.0, "net": onet, "hole": False})
+            for fp in self.board.GetFootprints():
+                for pad in fp.Pads():
+                    is_hole = pad.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH)
+                    if not (pad.IsOnLayer(layer_id) or is_hole):
+                        continue
+                    p = pad.GetPosition()
+                    obs.append({"kind": "pt", "x": p.x, "y": p.y,
+                                "r": self._item_radius_nm(pad), "net": pad.GetNetname(), "hole": is_hole})
+
+            gx = pcbnew.FromMM(grid)
+            px1, py1 = pcbnew.FromMM(x1), pcbnew.FromMM(y1)
+            px2, py2 = pcbnew.FromMM(x2), pcbnew.FromMM(y2)
+            free = []
+            y = py1
+            while y <= py2:
+                x = px1
+                while x <= px2:
+                    ok = True
+                    for ob in obs:
+                        if net is not None and ob["net"] == net and not ob["hole"]:
+                            continue
+                        if ob["kind"] == "pt":
+                            gap = math.hypot(x - ob["x"], y - ob["y"]) - probe_r - ob["r"]
+                        else:
+                            sx, sy, ex, ey = ob["seg"]
+                            gap = self._pt_seg_dist_nm(x, y, sx, sy, ex, ey) - probe_r - ob["r"]
+                        if gap < req:
+                            ok = False
+                            break
+                    if ok:
+                        free.append({"x": round(x / 1e6, 3), "y": round(y / 1e6, 3)})
+                    x += gx
+                y += gx
+
+            return {"success": True, "layer": layer_name, "gridMm": grid,
+                    "probeDiameterMm": round(probe_r * 2 / 1e6, 3),
+                    "freePointCount": len(free), "freePoints": free[:2000]}
+        except Exception as e:
+            logger.error(f"get_free_space failed: {e}")
+            return {"success": False, "message": "get_free_space failed", "errorDetails": str(e)}
+
+    @staticmethod
+    def _parse_price_tier(price_json: str, total_qty: int):
+        """Unit price for the tier covering total_qty. price_json like
+        '1-99:0.0737,100-299:0.0587,...' (tiers ascending)."""
+        try:
+            best = None
+            for seg in price_json.split(","):
+                rng, price = seg.split(":")
+                lo = rng.split("-")[0].strip()
+                lo = int(lo) if lo.isdigit() else 1
+                if total_qty >= lo:
+                    best = float(price)
+            return round(best, 5) if best is not None else None
+        except Exception:
+            return None
+
+    def _lcsc_of_footprint(self, fp):
+        for getter in ("LCSC", "LCSC Part #", "JLCPCB"):
+            try:
+                v = fp.GetFieldText(getter)
+                if v and v.strip().upper().startswith("C"):
+                    return v.strip()
+            except Exception:
+                pass
+        try:
+            for fld in fp.GetFields():
+                nm = fld.GetName().lower()
+                if "lcsc" in nm or "jlc" in nm:
+                    v = (fld.GetText() or "").strip()
+                    if v.upper().startswith("C"):
+                        return v
+        except Exception:
+            pass
+        return None
+
+    def estimate_cost(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Rough manufacturing cost: PCB fab + SMT assembly + parts. Parts are priced
+        from the local JLCPCB DB at the requested quantity tier; Basic parts have no
+        per-part setup fee, Extended do. All rates are approximate & overridable — a
+        planning estimate, NOT a quote."""
+        try:
+            import os
+            import sqlite3
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            qty = int(params.get("quantity", 5))
+            pcb_base = float(params.get("pcbBaseUsd", 2.0))
+            assembly_setup = float(params.get("assemblySetupUsd", 8.0))
+            extended_fee = float(params.get("extendedPartFeeUsd", 3.0))
+            joint_rate = float(params.get("perJointUsd", 0.0017))
+
+            try:
+                bb = self.board.GetBoardEdgesBoundingBox()
+                w_mm, h_mm = bb.GetWidth() / 1e6, bb.GetHeight() / 1e6
+                area_cm2 = (w_mm * h_mm) / 100.0
+            except Exception:
+                w_mm = h_mm = area_cm2 = 0.0
+
+            placements = 0
+            joints = 0
+            parts = {}
+            unmatched = []
+            for fp in self.board.GetFootprints():
+                npads = len(list(fp.Pads()))
+                if npads == 0:
+                    continue
+                placements += 1
+                joints += npads
+                lc = self._lcsc_of_footprint(fp)
+                if lc:
+                    parts[lc] = parts.get(lc, 0) + 1
+                else:
+                    unmatched.append(fp.GetReference())
+
+            parts_cost = 0.0
+            extended_unique = basic_unique = 0
+            unpriced = []
+            try:
+                from utils.platform_helper import PlatformHelper
+                db = os.path.join(str(PlatformHelper.get_data_dir()), "jlcpcb_parts.db")
+            except Exception:
+                db = os.path.join(os.path.expanduser("~"), ".kicad-mcp", "data", "jlcpcb_parts.db")
+            if os.path.exists(db) and parts:
+                con = sqlite3.connect(db)
+                for lc, cnt in parts.items():
+                    row = con.execute(
+                        "SELECT library_type, price_json, stock FROM components WHERE lcsc=?",
+                        (lc,)).fetchone()
+                    if not row:
+                        unpriced.append(lc)
+                        continue
+                    lib, price_json, _stock = row
+                    unit = self._parse_price_tier(price_json or "", qty * cnt)
+                    parts_cost += (unit or 0.0) * cnt * qty
+                    if lib == "Extended":
+                        extended_unique += 1
+                    else:
+                        basic_unique += 1
+                con.close()
+            elif not os.path.exists(db):
+                unpriced = list(parts.keys())
+
+            pcb_cost = pcb_base
+            if qty > 5:
+                pcb_cost += (qty - 5) * (pcb_base / 5.0) * 0.6
+            if area_cm2 > 100:
+                pcb_cost *= area_cm2 / 100.0
+            assembly = assembly_setup + extended_unique * extended_fee + joints * joint_rate * qty
+            total = pcb_cost + assembly + parts_cost
+
+            return {
+                "success": True,
+                "quantity": qty,
+                "board": {"width_mm": round(w_mm, 2), "height_mm": round(h_mm, 2),
+                          "area_cm2": round(area_cm2, 2)},
+                "counts": {"placements": placements, "joints": joints, "uniqueParts": len(parts),
+                           "basicParts": basic_unique, "extendedParts": extended_unique,
+                           "unmatchedFootprints": unmatched, "unpricedLcsc": unpriced},
+                "costUsd": {"pcbFab": round(pcb_cost, 2), "assembly": round(assembly, 2),
+                            "parts": round(parts_cost, 2), "total": round(total, 2)},
+                "assumptions": {"pcbBaseUsd": pcb_base, "assemblySetupUsd": assembly_setup,
+                                "extendedPartFeeUsd": extended_fee, "perJointUsd": joint_rate},
+                "note": ("Rough planning estimate (JLCPCB-style economy rates), NOT a quote. "
+                         "Unmatched footprints have no LCSC field; unpriced LCSC weren't in the DB."),
+            }
+        except Exception as e:
+            logger.error(f"estimate_cost failed: {e}")
+            return {"success": False, "message": "estimate_cost failed", "errorDetails": str(e)}
+
+    def audit_decoupling(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Heuristic power-integrity lint: for each IC power net, is there a
+        decoupling cap (cap-to-GND on that net) within ``maxDistanceMm`` of an IC
+        pad on it? Flags power nets with no nearby cap. Heuristic (net-name +
+        geometry) — not a substitute for review."""
+        try:
+            import re as _re
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            max_d_nm = float(params.get("maxDistanceMm", 5.0)) * 1e6
+            min_pins = int(params.get("minIcPins", 4))
+            gnd_re = _re.compile(r"(^|/)(GND|GROUND|VSS|[AD]GND|VEE)\b|GND$", _re.I)
+            pwr_re = _re.compile(r"(VCC|VDD|VBAT|VIN|VOUT|AVDD|DVDD|VREF|\+?\d+V\d*|\+\d+)", _re.I)
+
+            def is_gnd(n):
+                return bool(n) and bool(gnd_re.search(n))
+
+            def is_pwr(n):
+                return bool(n) and not is_gnd(n) and bool(pwr_re.search(n))
+
+            # decoupling caps: ref C*, 2 pads, one on GND -> the other net is "decoupled"
+            decap = {}
+            for fp in self.board.GetFootprints():
+                pads = list(fp.Pads())
+                if not fp.GetReference().upper().startswith("C") or len(pads) != 2:
+                    continue
+                nets = [p.GetNetname() for p in pads]
+                if any(is_gnd(n) for n in nets):
+                    other = [n for n in nets if not is_gnd(n)]
+                    if other and other[0]:
+                        pos = fp.GetPosition()
+                        decap.setdefault(other[0], []).append((pos.x, pos.y))
+
+            results = []
+            missing = 0
+            for fp in self.board.GetFootprints():
+                ref = fp.GetReference()
+                pads = list(fp.Pads())
+                if not (ref.upper().startswith(("U", "IC")) or len(pads) >= min_pins):
+                    continue
+                padnets = {}
+                for pad in pads:
+                    n = pad.GetNetname()
+                    if is_pwr(n):
+                        p = pad.GetPosition()
+                        padnets.setdefault(n, []).append((p.x, p.y))
+                for n, positions in padnets.items():
+                    caps = decap.get(n, [])
+                    nearest = None
+                    for (px, py) in positions:
+                        for (cx, cy) in caps:
+                            d = math.hypot(px - cx, py - cy)
+                            if nearest is None or d < nearest:
+                                nearest = d
+                    ok = nearest is not None and nearest <= max_d_nm
+                    results.append({"ref": ref, "net": n, "decoupled": ok,
+                                    "nearestCapMm": round(nearest / 1e6, 3) if nearest is not None else None})
+                    if not ok:
+                        missing += 1
+
+            results.sort(key=lambda r: (r["decoupled"], r["ref"]))
+            return {"success": True, "maxDistanceMm": max_d_nm / 1e6,
+                    "powerNetsChecked": len(results), "undecoupledCount": missing,
+                    "pins": results[:200],
+                    "note": ("Heuristic (net-name + geometry). 'decoupled:false' = no cap-to-GND on "
+                             "that net within maxDistanceMm of an IC pad. Verify against the schematic.")}
+        except Exception as e:
+            logger.error(f"audit_decoupling failed: {e}")
+            return {"success": False, "message": "audit_decoupling failed", "errorDetails": str(e)}
+
+    def run_dfm(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Design-for-manufacturing check against FAB limits (defaults = JLCPCB
+        economy 2-layer). Complements run_drc (which checks the board's OWN rules)
+        by checking hard fab limits: min trace, min drill, min via, annular ring,
+        hole-to-hole, and copper-to-edge (bbox-approx). All limits overridable (mm).
+        """
+        try:
+            import pcbnew
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            NM = 1e6
+            # Defaults = JLCPCB economy 2-layer 1oz published limits.
+            lim = {
+                "minTraceMm": float(params.get("minTraceMm", 0.127)),      # 5 mil
+                "minDrillMm": float(params.get("minDrillMm", 0.2)),         # PTH floor
+                "minViaDiaMm": float(params.get("minViaDiaMm", 0.5)),       # via pad
+                "minAnnularMm": float(params.get("minAnnularMm", 0.15)),    # 6 mil
+                "minHoleToHoleMm": float(params.get("minHoleToHoleMm", 0.254)),  # 10 mil
+                "minEdgeClearanceMm": float(params.get("minEdgeClearanceMm", 0.3)),
+            }
+            issues = []
+
+            def add(rule, detail, pos=None):
+                v = {"rule": rule, "detail": detail}
+                if pos is not None:
+                    v["pos"] = {"x": round(pos[0] / NM, 3), "y": round(pos[1] / NM, 3)}
+                issues.append(v)
+
+            holes = []  # (x_nm, y_nm, radius_nm)
+            for trk in self.board.GetTracks():
+                if isinstance(trk, pcbnew.PCB_VIA):
+                    p = trk.GetPosition()
+                    drill = trk.GetDrillValue()
+                    dia = self._item_radius_nm(trk) * 2.0  # bbox-based (GetWidth needs a layer in KiCad 10)
+                    if drill / NM < lim["minDrillMm"]:
+                        add("min_drill", f"via drill {drill/NM:.3f} < {lim['minDrillMm']} mm", (p.x, p.y))
+                    if dia / NM < lim["minViaDiaMm"]:
+                        add("min_via", f"via dia {dia/NM:.3f} < {lim['minViaDiaMm']} mm", (p.x, p.y))
+                    if (dia - drill) / 2.0 / NM < lim["minAnnularMm"]:
+                        add("annular_ring", f"via annular {(dia-drill)/2/NM:.3f} < {lim['minAnnularMm']} mm", (p.x, p.y))
+                    holes.append((p.x, p.y, drill / 2.0))
+                else:
+                    if trk.GetWidth() / NM < lim["minTraceMm"]:
+                        s = trk.GetStart()
+                        add("min_trace", f"trace {trk.GetWidth()/NM:.3f} < {lim['minTraceMm']} mm", (s.x, s.y))
+
+            for fp in self.board.GetFootprints():
+                for pad in fp.Pads():
+                    try:
+                        drill = pad.GetDrillSize().x
+                    except Exception:
+                        drill = 0
+                    if drill <= 0:
+                        continue
+                    p = pad.GetPosition()
+                    if drill / NM < lim["minDrillMm"]:
+                        add("min_drill", f"{fp.GetReference()} pad drill {drill/NM:.3f} < {lim['minDrillMm']} mm", (p.x, p.y))
+                    try:
+                        pad_min = min(pad.GetSize().x, pad.GetSize().y)
+                        if (pad_min - drill) / 2.0 / NM < lim["minAnnularMm"]:
+                            add("annular_ring", f"{fp.GetReference()} annular {(pad_min-drill)/2/NM:.3f} < {lim['minAnnularMm']} mm", (p.x, p.y))
+                    except Exception:
+                        pass
+                    holes.append((p.x, p.y, drill / 2.0))
+
+            # hole-to-hole (capped O(n^2))
+            if len(holes) <= 1500:
+                for i in range(len(holes)):
+                    xi, yi, ri = holes[i]
+                    for j in range(i + 1, len(holes)):
+                        xj, yj, rj = holes[j]
+                        gap = (math.hypot(xi - xj, yi - yj) - ri - rj) / NM
+                        if gap < lim["minHoleToHoleMm"]:
+                            add("hole_to_hole", f"holes {gap:.3f} < {lim['minHoleToHoleMm']} mm apart", (xi, yi))
+
+            # copper-to-edge (bbox approximation)
+            try:
+                edge = self.board.GetBoardEdgesBoundingBox()
+                el, er_, et, eb = edge.GetLeft(), edge.GetRight(), edge.GetTop(), edge.GetBottom()
+                minedge_nm = lim["minEdgeClearanceMm"] * NM
+                for trk in self.board.GetTracks():
+                    bb = trk.GetBoundingBox()
+                    d = min(bb.GetLeft() - el, er_ - bb.GetRight(), bb.GetTop() - et, eb - bb.GetBottom())
+                    if d < minedge_nm:
+                        c = trk.GetPosition()
+                        add("copper_to_edge", f"copper {max(d,0)/NM:.3f} < {lim['minEdgeClearanceMm']} mm from board edge (bbox approx)", (c.x, c.y))
+            except Exception:
+                pass
+
+            by_rule = {}
+            for v in issues:
+                by_rule[v["rule"]] = by_rule.get(v["rule"], 0) + 1
+            return {
+                "success": True,
+                "pass": len(issues) == 0,
+                "limits": lim,
+                "violationCount": len(issues),
+                "byRule": by_rule,
+                "violations": issues[:200],
+                "note": "Fab-limit check (JLCPCB economy 2-layer defaults). copper_to_edge is a bbox approximation. Run run_drc for the board's own electrical/spacing rules.",
+            }
+        except Exception as e:
+            logger.error(f"run_dfm failed: {e}")
+            return {"success": False, "message": "run_dfm failed", "errorDetails": str(e)}
+
+    def set_stackup(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Read (and optionally set) board stackup basics: total thickness and copper
+        layer count. Reports the effective outer-layer dielectric height for microstrip
+        impedance. NOTE: KiCad's detailed per-dielectric stackup isn't exposed to Python
+        (edit that in the GUI); this covers thickness + layer count. Auto-saved if set."""
+        try:
+            import pcbnew
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            ds = self.board.GetDesignSettings()
+            changed = []
+            if params.get("boardThicknessMm") is not None:
+                ds.SetBoardThickness(int(pcbnew.FromMM(float(params["boardThicknessMm"]))))
+                changed.append("boardThickness")
+            if params.get("copperLayerCount") is not None:
+                self.board.SetCopperLayerCount(int(params["copperLayerCount"]))
+                changed.append("copperLayerCount")
+            thick_mm = ds.GetBoardThickness() / 1e6
+            n_cu = self.board.GetCopperLayerCount()
+            copper_mm = float(params.get("copperOz", 1.0)) * 0.035
+            diel_h = round(max(thick_mm - 2 * copper_mm, 0.0), 3) if n_cu <= 2 else None
+            return {
+                "success": True, "changed": changed,
+                "boardThicknessMm": round(thick_mm, 3), "copperLayerCount": n_cu,
+                "outerDielectricHeightMm": diel_h,
+                "note": ("Detailed per-layer dielectric stackup isn't exposed to Python (edit in GUI). "
+                         "outerDielectricHeightMm feeds calc_impedance for 2-layer microstrip; for >2 "
+                         "layers set dielectricHeight explicitly from your fab's stackup."),
+            }
+        except Exception as e:
+            logger.error(f"set_stackup failed: {e}")
+            return {"success": False, "message": "set_stackup failed", "errorDetails": str(e)}
+
+    def calc_trace_width(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """IPC-2221 minimum trace width for a target current. Board-independent.
+        Approximate — derate for long runs / vias / high ambient."""
+        try:
+            current = float(params.get("current"))
+            temp_rise = float(params.get("tempRise", 10.0))
+            copper_oz = float(params.get("copperOz", 1.0))
+            layer = params.get("layer", "external")
+            k = 0.048 if layer == "external" else 0.024  # IPC-2221 constants
+            area_mils2 = (current / (k * (temp_rise ** 0.44))) ** (1.0 / 0.725)
+            thickness_mils = copper_oz * 1.378  # 1 oz ≈ 1.378 mils
+            width_mils = area_mils2 / thickness_mils
+            return {
+                "success": True,
+                "widthMm": round(width_mils * 0.0254, 4),
+                "widthMils": round(width_mils, 2),
+                "crossSectionMils2": round(area_mils2, 2),
+                "assumptions": {"current_A": current, "tempRise_C": temp_rise,
+                                "copper_oz": copper_oz, "layer": layer, "standard": "IPC-2221"},
+                "note": "Approximation; derate for long runs, vias, ambient. Use a field solver when critical.",
+            }
+        except (TypeError, ValueError) as e:
+            return {"success": False, "message": "calc_trace_width: bad params",
+                    "errorDetails": f"'current' (amps) is required. {e}"}
+
+    def calc_impedance(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Approximate controlled-impedance: single-ended microstrip or stripline,
+        plus differential if edge-to-edge ``spacing`` is given. FR4 er≈4.3."""
+        try:
+            import math as _m
+            typ = params.get("type", "microstrip")
+            w = float(params.get("traceWidth"))
+            h = float(params.get("dielectricHeight"))
+            t = float(params.get("traceThickness", 0.035))
+            er = float(params.get("er", 4.3))
+            if typ == "stripline":
+                zo = (60.0 / _m.sqrt(er)) * _m.log(4.0 * h / (0.67 * _m.pi * (0.8 * w + t)))
+            else:
+                zo = (87.0 / _m.sqrt(er + 1.41)) * _m.log(5.98 * h / (0.8 * w + t))
+            out = {"success": True, "type": typ, "singleEndedOhms": round(zo, 2),
+                   "assumptions": {"traceWidth_mm": w, "dielectricHeight_mm": h,
+                                   "traceThickness_mm": t, "er": er},
+                   "note": "Closed-form approximation; use a 2D field solver for tight tolerances."}
+            s = params.get("spacing")
+            if s is not None:
+                s = float(s)
+                out["differentialOhms"] = round(2.0 * zo * (1.0 - 0.48 * _m.exp(-0.96 * s / h)), 2)
+                out["assumptions"]["spacing_mm"] = s
+            return out
+        except (TypeError, ValueError) as e:
+            return {"success": False, "message": "calc_impedance: bad params",
+                    "errorDetails": f"traceWidth & dielectricHeight (mm) required. {e}"}
+
     def run_drc(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Run Design Rule Check using kicad-cli"""
         import json

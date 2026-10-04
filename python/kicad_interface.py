@@ -477,6 +477,10 @@ class KiCADInterface(SchematicHandlersMixin):
             "get_board_info": self.board_commands.get_board_info,
             "get_layer_list": self.board_commands.get_layer_list,
             "get_board_2d_view": self.board_commands.get_board_2d_view,
+            "get_board_3d_view": self.board_commands.get_board_3d_view,
+            "import_gerber": self._handle_import_gerber,
+            "panelize_board": self._handle_panelize_board,
+            "diff_boards": self._handle_diff_boards,
             "get_board_extents": self.board_commands.get_board_extents,
             "add_board_outline": self.board_commands.add_board_outline,
             "clear_board_outline": self.board_commands.clear_board_outline,
@@ -509,6 +513,7 @@ class KiCADInterface(SchematicHandlersMixin):
             "check_placement_clearance": self.component_commands.check_placement_clearance,
             "move_footprint_text": self.component_commands.move_footprint_text,
             "place_component_array": self.component_commands.place_component_array,
+            "autoplace_silkscreen": self.component_commands.autoplace_silkscreen,
             "align_components": self.component_commands.align_components,
             "check_courtyard_overlaps": self.component_commands.check_courtyard_overlaps,
             "suggest_placement": self.component_commands.suggest_placement,
@@ -516,6 +521,11 @@ class KiCADInterface(SchematicHandlersMixin):
             "set_footprint_type": self.component_commands.set_footprint_type,
             # Routing commands
             "add_net": self.routing_commands.add_net,
+            "chain_components": self.routing_commands.chain_components,
+            "get_trace_length": self.routing_commands.get_trace_length,
+            "highlight_net": self.routing_commands.highlight_net,
+            "match_lengths": self.routing_commands.match_lengths,
+            "add_test_points": self.routing_commands.add_test_points,
             "route_trace": self.routing_commands.route_trace,
             "route_arc_trace": self.routing_commands.route_arc_trace,
             "add_via": self.routing_commands.add_via,
@@ -528,6 +538,8 @@ class KiCADInterface(SchematicHandlersMixin):
             "get_nets_list": self.routing_commands.get_nets_list,
             "create_netclass": self.routing_commands.create_netclass,
             "add_copper_pour": self.routing_commands.add_copper_pour,
+            "delete_zone": self.routing_commands.delete_zone,
+            "remove_layer": self.routing_commands.remove_layer,
             "route_differential_pair": self.routing_commands.route_differential_pair,
             "refill_zones": self._handle_refill_zones,
             # Design rule commands
@@ -537,6 +549,16 @@ class KiCADInterface(SchematicHandlersMixin):
             "get_drc_violations": self.design_rule_commands.get_drc_violations,
             "assign_net_to_class": self.design_rule_commands.assign_net_to_class,
             "check_clearance": self.design_rule_commands.check_clearance,
+            "check_route_path": self.design_rule_commands.check_route_path,
+            "can_place_via": self.design_rule_commands.can_place_via,
+            "get_unconnected_items": self.design_rule_commands.get_unconnected_items,
+            "get_free_space": self.design_rule_commands.get_free_space,
+            "run_dfm": self.design_rule_commands.run_dfm,
+            "estimate_cost": self.design_rule_commands.estimate_cost,
+            "calc_trace_width": self.design_rule_commands.calc_trace_width,
+            "calc_impedance": self.design_rule_commands.calc_impedance,
+            "audit_decoupling": self.design_rule_commands.audit_decoupling,
+            "set_stackup": self.design_rule_commands.set_stackup,
             "set_layer_constraints": self.design_rule_commands.set_layer_constraints,
             # Export commands
             "export_gerber": self.export_commands.export_gerber,
@@ -1173,6 +1195,7 @@ class KiCADInterface(SchematicHandlersMixin):
         # reported success and wrote nothing to disk (#222).
         "add_layer",
         "place_component",
+        "place_component_array",
         "move_component",
         "rotate_component",
         "delete_component",
@@ -1192,12 +1215,18 @@ class KiCADInterface(SchematicHandlersMixin):
         "add_board_text",
         "move_footprint_text",
         "add_copper_pour",
+        "delete_zone",
+        "remove_layer",
         "refill_zones",
         "import_svg_logo",
         "sync_schematic_to_board",
         "create_board_from_schematic",
         "connect_passthrough",
         "connect_to_net",
+        "chain_components",
+        "add_test_points",
+        "autoplace_silkscreen",
+        "set_stackup",
         "set_footprint_type",
     }
 
@@ -1490,6 +1519,137 @@ class KiCADInterface(SchematicHandlersMixin):
                 )
 
         return {"saved": True, "boardPath": board_path, "backup": backup_path}
+
+    def _handle_import_gerber(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Measure a Gerber+drill folder into geometry JSON (pads, holes, outline,
+        min pad spacing) in mm, via the gerbonara venv (Python 3.13). Gerbers carry
+        only copper+hole geometry — NO refdes/values/footprints/nets — so this is
+        measured reality for rebuilding with correct pitch, not an editable board."""
+        import json as _json
+        import os as _os
+        import subprocess as _sub
+
+        gerber_dir = params.get("gerberDir") or params.get("dir")
+        if not gerber_dir or not _os.path.isdir(gerber_dir):
+            return {"success": False, "message": "gerberDir not found",
+                    "errorDetails": f"Not a directory: {gerber_dir!r}"}
+        home = _os.path.expanduser("~")
+        venv_py = _os.path.join(home, ".kicad-mcp", "gerber-venv", "Scripts", "python.exe")
+        script = _os.path.join(home, ".kicad-mcp", "gerber_measure.py")
+        if not _os.path.isfile(venv_py) or not _os.path.isfile(script):
+            return {"success": False, "message": "Gerber importer not set up",
+                    "errorDetails": (f"Missing {venv_py} or {script}. gerbonara needs Python >=3.12: "
+                                     "create ~/.kicad-mcp/gerber-venv from a 3.12+ python and "
+                                     "`pip install gerbonara`.")}
+        try:
+            r = _sub.run([venv_py, script, gerber_dir], capture_output=True, text=True,
+                         timeout=int(params.get("timeoutSec", 120)))
+        except _sub.TimeoutExpired:
+            return {"success": False, "message": "Gerber import timed out"}
+        if not r.stdout.strip():
+            return {"success": False, "message": "Gerber import produced no output",
+                    "errorDetails": (r.stderr or "")[:500]}
+        try:
+            return _json.loads(r.stdout)
+        except Exception as e:
+            return {"success": False, "message": "Gerber import: unparseable output",
+                    "errorDetails": f"{e} :: {r.stdout[:300]}"}
+
+    def _handle_diff_boards(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Compare two .kicad_pcb revisions: added / removed / moved / changed
+        footprints (by reference), plus footprint/track/net counts."""
+        import os as _os
+        a, bp = params.get("boardA"), params.get("boardB")
+        if not a or not _os.path.isfile(a) or not bp or not _os.path.isfile(bp):
+            return {"success": False, "message": "boardA and boardB must be existing .kicad_pcb files",
+                    "errorDetails": f"A={a!r} B={bp!r}"}
+        try:
+            ba = pcbnew.LoadBoard(a)
+            bb = pcbnew.LoadBoard(bp)
+        except Exception as e:
+            return {"success": False, "message": "Board load failed", "errorDetails": str(e)}
+
+        def snap(board):
+            d = {}
+            for fp in board.GetFootprints():
+                p = fp.GetPosition()
+                try:
+                    rot = round(fp.GetOrientationDegrees(), 2)
+                except Exception:
+                    rot = 0.0
+                try:
+                    fpid = str(fp.GetFPID().GetLibItemName())
+                except Exception:
+                    fpid = ""
+                d[fp.GetReference()] = {"x": round(p.x / 1e6, 3), "y": round(p.y / 1e6, 3),
+                                        "rot": rot, "value": fp.GetValue(), "fpid": fpid}
+            return d
+
+        A, B = snap(ba), snap(bb)
+        added = sorted(r for r in B if r not in A)
+        removed = sorted(r for r in A if r not in B)
+        moved, changed = [], []
+        for r in sorted(set(A) & set(B)):
+            if (A[r]["x"], A[r]["y"], A[r]["rot"]) != (B[r]["x"], B[r]["y"], B[r]["rot"]):
+                moved.append({"ref": r, "from": {k: A[r][k] for k in ("x", "y", "rot")},
+                              "to": {k: B[r][k] for k in ("x", "y", "rot")}})
+            if (A[r]["value"], A[r]["fpid"]) != (B[r]["value"], B[r]["fpid"]):
+                changed.append({"ref": r, "from": {"value": A[r]["value"], "fpid": A[r]["fpid"]},
+                                "to": {"value": B[r]["value"], "fpid": B[r]["fpid"]}})
+
+        def counts(board):
+            return {"footprints": len(list(board.GetFootprints())),
+                    "tracks": len(list(board.GetTracks())),
+                    "nets": board.GetNetInfo().GetNetCount()}
+
+        return {"success": True,
+                "summary": {"added": len(added), "removed": len(removed),
+                            "moved": len(moved), "changed": len(changed)},
+                "added": added, "removed": removed, "moved": moved[:200], "changed": changed[:200],
+                "counts": {"boardA": counts(ba), "boardB": counts(bb)}}
+
+    def _handle_panelize_board(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Panelize a .kicad_pcb into a production grid (rails, mouse-bites/V-cuts,
+        fiducials, tooling) via KiKit in its dedicated venv (KiCad Python +
+        --system-site-packages + kikit)."""
+        import json as _json
+        import os as _os
+        import subprocess as _sub
+
+        inp = params.get("input")
+        if not inp and self.board:
+            inp = self.board.GetFileName()
+        if not inp or not _os.path.isfile(inp):
+            return {"success": False, "message": "input .kicad_pcb not found",
+                    "errorDetails": f"Provide 'input' or load a board. Got: {inp!r}"}
+        out = params.get("output") or (_os.path.splitext(inp)[0] + "_panel.kicad_pcb")
+        home = _os.path.expanduser("~")
+        venv_py = _os.path.join(home, ".kicad-mcp", "kikit-venv", "Scripts", "python.exe")
+        script = _os.path.join(home, ".kicad-mcp", "kikit_panelize.py")
+        if not _os.path.isfile(venv_py) or not _os.path.isfile(script):
+            return {"success": False, "message": "Panelizer not set up",
+                    "errorDetails": (f"Missing {venv_py} or {script}. Create a venv with "
+                                     "`python -m venv --system-site-packages` off KiCad's python "
+                                     "and `pip install kikit`.")}
+        cfg = dict(params)
+        cfg["input"] = inp
+        cfg["output"] = out
+        try:
+            r = _sub.run([venv_py, script, _json.dumps(cfg)], capture_output=True, text=True,
+                         timeout=int(params.get("timeoutSec", 300)))
+        except _sub.TimeoutExpired:
+            return {"success": False, "message": "Panelize timed out"}
+        # KiKit floods stderr with harmless wx 'duplicate image handler' lines — parse stdout.
+        txt = (r.stdout or "").strip()
+        for line in reversed(txt.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    return _json.loads(line)
+                except Exception:
+                    pass
+        return {"success": False, "message": "Panelize failed",
+                "errorDetails": (r.stderr or txt or "no output")[-600:]}
 
     def _update_command_handlers(self) -> None:
         """Update board reference in all command handlers"""

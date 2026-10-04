@@ -52,41 +52,26 @@ class ComponentCommands(PlacementOptimizerCommands):
                     "errorDetails": "componentId and position are required",
                 }
 
-            # Find footprint using library manager
-            # component_id can be "Library:Footprint" or just "Footprint"
-            footprint_result = self.library_manager.find_footprint(component_id)
-
-            if not footprint_result:
-                # Try to suggest similar footprints
-                suggestions = self.library_manager.search_footprints(f"*{component_id}*", limit=5)
+            # Resolve footprint: global library manager, then project + global fp-lib-table.
+            # The lookup key can be "Library:Footprint" or just "Footprint".
+            # `footprint` is the PCB footprint id and is authoritative when given;
+            # `componentId` (often the schematic symbol id) is the fallback. This
+            # lets callers pass footprint="Lib:FP" while componentId is a bare name.
+            resolve_id = footprint or component_id
+            resolved = self._resolve_footprint(resolve_id)
+            if not resolved:
+                suggestions = self.library_manager.search_footprints(f"*{resolve_id}*", limit=5)
                 suggestion_text = ""
                 if suggestions:
                     suggestion_text = "\n\nDid you mean one of these?\n" + "\n".join(
                         [f"  - {s['full_name']}" for s in suggestions]
                     )
-
                 return {
                     "success": False,
                     "message": "Footprint not found",
-                    "errorDetails": f"Could not find footprint: {component_id}{suggestion_text}",
+                    "errorDetails": f"Could not resolve footprint: {resolve_id}{suggestion_text}",
                 }
-
-            library_path, footprint_name = footprint_result
-
-            # Load footprint from library
-            # Extract library nickname from path
-            library_nickname = None
-            for nick, path in self.library_manager.libraries.items():
-                if path == library_path:
-                    library_nickname = nick
-                    break
-
-            if not library_nickname:
-                return {
-                    "success": False,
-                    "message": "Internal error",
-                    "errorDetails": "Could not determine library nickname",
-                }
+            library_path, footprint_name, library_nickname = resolved
 
             # Load the footprint
             module = pcbnew.FootprintLoad(library_path, footprint_name)
@@ -169,6 +154,67 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "message": "Failed to place component",
                 "errorDetails": str(e),
             }
+
+    def _resolve_footprint(self, component_id: str):
+        """Resolve 'Lib:Footprint' (or bare 'Footprint') to (library_path, fp_name,
+        nickname). Tries the global library manager first, then the PROJECT
+        fp-lib-table (so project-local .pretty libs work — the #1 silent-fail
+        cause), then the global fp-lib-table. Returns None if unresolvable."""
+        import os as _os
+        import re as _re
+
+        res = self.library_manager.find_footprint(component_id)
+        if res:
+            library_path, fp_name = res
+            nick = None
+            for n, p in self.library_manager.libraries.items():
+                if p == library_path:
+                    nick = n
+                    break
+            if not nick:
+                nick = component_id.split(":", 1)[0] if ":" in component_id else fp_name
+            return library_path, fp_name, nick
+
+        if ":" not in component_id:
+            return None
+        nick, fp_name = component_id.split(":", 1)
+
+        tables = []
+        try:
+            bf = self.board.GetFileName() if self.board else None
+        except Exception:
+            bf = None
+        if bf:
+            proj_dir = _os.path.dirname(bf)
+            tables.append((_os.path.join(proj_dir, "fp-lib-table"), proj_dir))
+        appdata = _os.environ.get("APPDATA", "")
+        bases = [_os.path.join(_os.path.expanduser("~"), ".config", "kicad")]
+        if appdata:
+            bases.append(_os.path.join(appdata, "kicad"))
+        for base in bases:
+            for ver in ("10.0", "9.0", "8.0"):
+                tables.append((_os.path.join(base, ver, "fp-lib-table"), None))
+
+        pat = (r'\(lib\s+\(name\s+"?' + _re.escape(nick)
+               + r'"?\)(?:[^()]|\([^()]*\))*?\(uri\s+"?([^")]+)"?\)')
+        for tbl, proj_dir in tables:
+            if not _os.path.isfile(tbl):
+                continue
+            try:
+                with open(tbl, encoding="utf-8") as f:
+                    txt = f.read()
+            except Exception:
+                continue
+            m = _re.search(pat, txt, _re.S)
+            if not m:
+                continue
+            uri = m.group(1).strip()
+            if proj_dir:
+                uri = uri.replace("${KIPRJMOD}", proj_dir).replace("$(KIPRJMOD)", proj_dir)
+            uri = _os.path.expandvars(uri)
+            if _os.path.isdir(uri):
+                return uri, fp_name, nick
+        return None
 
     def move_component(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Move an existing component to a new position"""
@@ -1301,6 +1347,43 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "errorDetails": str(e),
             }
 
+    def autoplace_silkscreen(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Move each footprint's reference designator to a clean offset above the
+        part (reduces silk-over-pad, a top DFM rejection reason). Optional text
+        height; optional refs filter. Heuristic cleanup — run run_dfm after. Auto-saved."""
+        try:
+            import pcbnew
+            if not self.board:
+                return {"success": False, "message": "No board is loaded",
+                        "errorDetails": "Load or create a board first"}
+            gap = int(pcbnew.FromMM(float(params.get("gapMm", 0.5))))
+            size = params.get("textHeightMm")
+            refs_filter = set(params["refs"]) if params.get("refs") else None
+            moved = 0
+            for fp in self.board.GetFootprints():
+                if refs_filter is not None and fp.GetReference() not in refs_filter:
+                    continue
+                ref = fp.Reference()
+                if not ref:
+                    continue
+                if size:
+                    h = int(pcbnew.FromMM(float(size)))
+                    try:
+                        ref.SetTextHeight(h)
+                        ref.SetTextWidth(h)
+                    except Exception:
+                        pass
+                bb = fp.GetBoundingBox()
+                cx = (bb.GetLeft() + bb.GetRight()) // 2
+                th = ref.GetTextHeight()
+                ref.SetPosition(pcbnew.VECTOR2I(cx, bb.GetTop() - gap - th // 2))
+                moved += 1
+            return {"success": True, "moved": moved,
+                    "note": "Refdes centered above each part's bounding box. Run run_dfm to confirm no silk-over-pad remains."}
+        except Exception as e:
+            logger.error(f"autoplace_silkscreen failed: {e}")
+            return {"success": False, "message": "autoplace_silkscreen failed", "errorDetails": str(e)}
+
     def place_component_array(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Place an array of components in a grid or circular pattern"""
         try:
@@ -1312,32 +1395,47 @@ class ComponentCommands(PlacementOptimizerCommands):
                 }
 
             component_id = params.get("componentId")
+            # `footprint` is the PCB footprint id and is authoritative for
+            # resolution when supplied; componentId is the fallback lookup key.
+            # (Both helpers below take this as the resolution key.)
+            component_id = params.get("footprint") or component_id
             pattern = params.get("pattern", "grid")  # grid or circular
             count = params.get("count")
-            reference_prefix = params.get("referencePrefix", "U")
+            # Accept referencePrefix ("R") or derive it from startReference ("R1").
+            reference_prefix = params.get("referencePrefix")
+            if not reference_prefix:
+                start_ref = params.get("startReference")
+                reference_prefix = start_ref.rstrip("0123456789") if start_ref else "U"
             value = params.get("value")
-
-            if not component_id or not count:
-                return {
-                    "success": False,
-                    "message": "Missing parameters",
-                    "errorDetails": "componentId and count are required",
-                }
 
             if pattern == "grid":
                 start_position = params.get("startPosition")
                 rows = params.get("rows")
                 columns = params.get("columns")
+                # Accept spacingX/spacingY OR the TS names columnSpacing/rowSpacing.
                 spacing_x = params.get("spacingX")
+                if spacing_x is None:
+                    spacing_x = params.get("columnSpacing")
                 spacing_y = params.get("spacingY")
+                if spacing_y is None:
+                    spacing_y = params.get("rowSpacing")
                 rotation = params.get("rotation", 0)
                 layer = params.get("layer", "F.Cu")
+                # count is optional for grids: default to rows*columns.
+                if count is None and rows and columns:
+                    count = rows * columns
 
+                if not component_id or not count:
+                    return {
+                        "success": False,
+                        "message": "Missing parameters",
+                        "errorDetails": "componentId and count (or rows*columns) are required",
+                    }
                 if not start_position or not rows or not columns or not spacing_x or not spacing_y:
                     return {
                         "success": False,
                         "message": "Missing grid parameters",
-                        "errorDetails": "For grid pattern, startPosition, rows, columns, spacingX, and spacingY are required",
+                        "errorDetails": "For grid pattern need startPosition, rows, columns, and spacing (spacingX/spacingY or columnSpacing/rowSpacing)",
                     }
 
                 if rows * columns != count:
@@ -1361,6 +1459,12 @@ class ComponentCommands(PlacementOptimizerCommands):
                 )
 
             elif pattern == "circular":
+                if not component_id or not count:
+                    return {
+                        "success": False,
+                        "message": "Missing parameters",
+                        "errorDetails": "componentId and count are required for circular arrays",
+                    }
                 center = params.get("center")
                 radius = params.get("radius")
                 angle_start = params.get("angleStart", 0)
@@ -1395,11 +1499,27 @@ class ComponentCommands(PlacementOptimizerCommands):
                     "errorDetails": "Pattern must be 'grid' or 'circular'",
                 }
 
-            return {
+            actual = len(placed_components)
+            if actual == 0:
+                return {
+                    "success": False,
+                    "message": f"Placed 0 of {count} — no components were created",
+                    "errorDetails": (f"Every placement failed; the footprint '{component_id}' most "
+                                     "likely could not be resolved or loaded. Verify the library id "
+                                     "and that its library is registered (global or the project's "
+                                     "fp-lib-table)."),
+                    "components": [],
+                }
+            resp = {
                 "success": True,
-                "message": f"Placed {count} components in {pattern} pattern",
+                "message": f"Placed {actual} of {count} components in {pattern} pattern",
+                "placed": actual,
+                "requested": count,
                 "components": placed_components,
             }
+            if actual < count:
+                resp["warning"] = f"{count - actual} of {count} components failed to place"
+            return resp
 
         except Exception as e:
             logger.error(f"Error placing component array: {str(e)}")
@@ -1594,6 +1714,37 @@ class ComponentCommands(PlacementOptimizerCommands):
                 "errorDetails": str(e),
             }
 
+    def _load_template(self, component_id: str, layer: str):
+        """Resolve + load a footprint ONCE for array placement. Returns
+        (template, fpid, layer_id) or None. Cloning this template per cell avoids
+        one disk read per part (784 parts ≈ 0.02s vs a 30s timeout)."""
+        resolved = self._resolve_footprint(component_id)
+        if not resolved:
+            return None
+        library_path, footprint_name, nickname = resolved
+        template = pcbnew.FootprintLoad(library_path, footprint_name)
+        if not template:
+            return None
+        fpid = pcbnew.LIB_ID(nickname, footprint_name)
+        layer_id = self.board.GetLayerID(layer)
+        return template, fpid, layer_id
+
+    def _clone_place(self, template, fpid, layer_id, layer, x_nm, y_nm, reference, value, rotation):
+        """Clone the template footprint to (x_nm, y_nm) and add it to the board."""
+        fp = pcbnew.FOOTPRINT(template)
+        fp.SetPosition(pcbnew.VECTOR2I(int(x_nm), int(y_nm)))
+        fp.SetReference(reference)
+        if value:
+            fp.SetValue(value)
+        fp.SetFPID(fpid)
+        fp.SetOrientation(pcbnew.EDA_ANGLE(rotation, pcbnew.DEGREES_T))
+        if layer != "B.Cu" and layer_id is not None and layer_id >= 0:
+            fp.SetLayer(layer_id)
+        self.board.Add(fp)
+        if layer == "B.Cu" and not fp.IsFlipped():
+            fp.Flip(fp.GetPosition(), False)
+        return fp
+
     def _place_grid_array(
         self,
         component_id: str,
@@ -1607,45 +1758,26 @@ class ComponentCommands(PlacementOptimizerCommands):
         rotation: float,
         layer: str,
     ) -> List[Dict[str, Any]]:
-        """Place components in a grid pattern and return the list of placed components"""
+        """Place a grid of a footprint — loads the template once, clones per cell."""
         placed = []
-
-        # Convert spacing to nm
         unit = start_position.get("unit", "mm")
-        scale = (
-            1000000 if unit == "mm" else (25400 if unit == "mil" else 25400000)
-        )  # mm, mil, or inch to nm
-        spacing_x_nm = int(spacing_x * scale)
-        spacing_y_nm = int(spacing_y * scale)
-
-        # Get layer ID
-        layer_id = self.board.GetLayerID(layer)
-
+        scale = 1000000 if unit == "mm" else (25400 if unit == "mil" else 25400000)
+        tpl = self._load_template(component_id, layer)
+        if not tpl:
+            return []  # outer reports the honest 0-placed failure (footprint unresolvable)
+        template, fpid, layer_id = tpl
         for row in range(rows):
             for col in range(columns):
-                # Calculate position
                 x = start_position["x"] + (col * spacing_x)
                 y = start_position["y"] + (row * spacing_y)
-
-                # Generate reference
-                index = row * columns + col + 1
-                component_reference = f"{reference_prefix}{index}"
-
-                # Place component
-                result = self.place_component(
-                    {
-                        "componentId": component_id,
-                        "position": {"x": x, "y": y, "unit": unit},
-                        "reference": component_reference,
-                        "value": value,
-                        "rotation": rotation,
-                        "layer": layer,
-                    }
-                )
-
-                if result["success"]:
-                    placed.append(result["component"])
-
+                ref = f"{reference_prefix}{row * columns + col + 1}"
+                self._clone_place(template, fpid, layer_id, layer, x * scale, y * scale,
+                                  ref, value, rotation)
+                placed.append({
+                    "reference": ref, "value": value or template.GetValue(),
+                    "position": {"x": x, "y": y, "unit": unit},
+                    "rotation": rotation, "layer": layer,
+                })
         return placed
 
     def _place_circular_array(
@@ -1661,42 +1793,28 @@ class ComponentCommands(PlacementOptimizerCommands):
         rotation_offset: float,
         layer: str,
     ) -> List[Dict[str, Any]]:
-        """Place components in a circular pattern and return the list of placed components"""
+        """Place a circular/arc pattern — loads the template once, clones per part."""
         placed = []
-
-        # Get unit
         unit = center.get("unit", "mm")
-
+        scale = 1000000 if unit == "mm" else (25400 if unit == "mil" else 25400000)
+        tpl = self._load_template(component_id, layer)
+        if not tpl:
+            return []  # outer reports the honest 0-placed failure
+        template, fpid, layer_id = tpl
         for i in range(count):
-            # Calculate angle for this component
             angle = angle_start + (i * angle_step)
             angle_rad = math.radians(angle)
-
-            # Calculate position
             x = center["x"] + (radius * math.cos(angle_rad))
             y = center["y"] + (radius * math.sin(angle_rad))
-
-            # Generate reference
-            component_reference = f"{reference_prefix}{i+1}"
-
-            # Calculate rotation (pointing outward from center)
-            component_rotation = angle + rotation_offset
-
-            # Place component
-            result = self.place_component(
-                {
-                    "componentId": component_id,
-                    "position": {"x": x, "y": y, "unit": unit},
-                    "reference": component_reference,
-                    "value": value,
-                    "rotation": component_rotation,
-                    "layer": layer,
-                }
-            )
-
-            if result["success"]:
-                placed.append(result["component"])
-
+            ref = f"{reference_prefix}{i + 1}"
+            component_rotation = angle + rotation_offset  # point outward
+            self._clone_place(template, fpid, layer_id, layer, x * scale, y * scale,
+                              ref, value, component_rotation)
+            placed.append({
+                "reference": ref, "value": value or template.GetValue(),
+                "position": {"x": x, "y": y, "unit": unit},
+                "rotation": component_rotation, "layer": layer,
+            })
         return placed
 
     def _align_components_horizontally(

@@ -79,6 +79,12 @@ export function registerFreeroutingTools(server: McpServer, callKicadScript: Fun
         .string()
         .optional()
         .describe("Output DSN file path (default: same dir as board)"),
+      includeWiring: z
+        .boolean()
+        .optional()
+        .describe(
+          "Keep existing routed tracks in the DSN (default true). Set false before a re-route so Freerouting starts clean instead of ripping up good routing (4->17 unrouted on NanoV1).",
+        ),
     },
     async (args: any) => {
       const result = await callKicadScript("export_dsn", args);

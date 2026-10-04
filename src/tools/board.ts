@@ -21,6 +21,57 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
   logger.info("Registering board management tools");
 
   // ------------------------------------------------------
+  // 3D Render (kicad-cli pcb render) — spot collisions / mechanical fit
+  // ------------------------------------------------------
+  server.tool(
+    "get_board_3d_view",
+    "Render the PCB in 3D to a PNG/JPG (via kicad-cli pcb render). Catches component collisions, connector overhang, and mechanical fit a flat 2D view can't show. responseMode 'inline' (image to Claude) or 'file'.",
+    {
+      pcbPath: z.string().optional().describe("Path to .kicad_pcb (falls back to loaded board)"),
+      side: z
+        .enum(["top", "bottom", "left", "right", "front", "back"])
+        .optional()
+        .describe("View side (default top)"),
+      rotate: z.string().optional().describe("Rotate 'X,Y,Z' deg, e.g. '-45,0,45' for isometric"),
+      quality: z.enum(["basic", "high"]).optional().describe("basic (fast) or high (raytraced)"),
+      perspective: z.boolean().optional().describe("Perspective projection instead of orthographic"),
+      floor: z.boolean().optional().describe("Enable floor + shadows"),
+      zoom: z.number().optional().describe("Camera zoom (default 1)"),
+      background: z.enum(["default", "transparent", "opaque"]).optional().describe("Image background"),
+      width: z.number().optional().describe("Image width px (default 1600)"),
+      height: z.number().optional().describe("Image height px (default 900)"),
+      format: z.enum(["png", "jpg"]).optional().describe("Output format (default png)"),
+      responseMode: z.enum(["inline", "file"]).optional().describe("inline (default) or file"),
+    },
+    async (args) => {
+      const result = await callKicadScript("get_board_3d_view", args);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    },
+  );
+
+  // ------------------------------------------------------
+  // Remove Layer Tool (reduce copper stackup, e.g. 4 -> 2)
+  // ------------------------------------------------------
+  server.tool(
+    "remove_layer",
+    "Reduce the copper stackup to copperLayerCount (even, >=2). Use 2 to convert a 4-layer board back to 2 layers. Auto-saved. Replaces hand-editing the layer table.",
+    {
+      copperLayerCount: z.number().describe("Target copper layer count, e.g. 2"),
+    },
+    async (args) => {
+      const result = await callKicadScript("remove_layer", args);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result),
+          },
+        ],
+      };
+    },
+  );
+
+  // ------------------------------------------------------
   // Set Board Size Tool
   // ------------------------------------------------------
   server.tool(
@@ -522,8 +573,14 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
         .describe(
           '"inline" (default): image returned directly; "file": written to disk, filePath returned',
         ),
+      region: z
+        .array(z.number())
+        .optional()
+        .describe(
+          "Crop+zoom to a board region [x1,y1,x2,y2] in mm (board coords). Fills the output at full resolution — inspect a pad cluster without hand-cropping a PDF.",
+        ),
     },
-    async ({ pcbPath, layers, width, height, format, responseMode }) => {
+    async ({ pcbPath, layers, width, height, format, responseMode, region }) => {
       logger.debug("Getting 2D board view");
       const result = await callKicadScript("get_board_2d_view", {
         pcbPath,
@@ -532,6 +589,7 @@ export function registerBoardTools(server: McpServer, callKicadScript: CommandFu
         height,
         format,
         responseMode,
+        region,
       });
 
       if (result.success) {

@@ -247,6 +247,49 @@ class BoardViewCommands:
 
                 svg_path = svg_files[0]
 
+                # Optional region crop: rewrite the SVG viewBox to [x1,y1,x2,y2]
+                # in board mm so just that region fills the output at full
+                # resolution (zoom into a pad cluster without hand-cropping a PDF).
+                region = params.get("region")
+                if region and len(region) == 4:
+                    import re as _re
+                    rx1, ry1, rx2, ry2 = (float(v) for v in region)
+                    rw, rh = abs(rx2 - rx1), abs(ry2 - ry1)
+                    if rw > 0 and rh > 0:
+                        # kicad-cli normalizes the exported SVG so the board's
+                        # Edge.Cuts min corner sits at viewBox origin (0,0), with
+                        # 1 unit = 1 mm. The region is given in ABSOLUTE board
+                        # (KiCad) mm, so it must be shifted by that min corner —
+                        # without this the viewBox points at empty space off the
+                        # drawing and the crop renders blank (the reported bug).
+                        off_x = off_y = 0.0
+                        try:
+                            import pcbnew as _pcb
+                            _bd = self.board
+                            if (not _bd) or (_bd.GetFileName() != pcb_path):
+                                _bd = _pcb.LoadBoard(pcb_path)
+                            _bb = _bd.GetBoardEdgesBoundingBox()
+                            off_x = _bb.GetLeft() / 1e6
+                            off_y = _bb.GetTop() / 1e6
+                        except Exception as _e:
+                            logger.warning(f"region offset lookup failed: {_e}")
+                        vb_x = min(rx1, rx2) - off_x
+                        vb_y = min(ry1, ry2) - off_y
+                        with open(svg_path, "r", encoding="utf-8") as _f:
+                            _svg = _f.read()
+                        _svg = _re.sub(
+                            r'viewBox="[^"]*"',
+                            f'viewBox="{vb_x} {vb_y} {rw} {rh}"',
+                            _svg, count=1)
+                        _svg = _re.sub(r'\bwidth="[^"]*"', f'width="{rw}mm"', _svg, count=1)
+                        _svg = _re.sub(r'\bheight="[^"]*"', f'height="{rh}mm"', _svg, count=1)
+                        _crop = os.path.join(tmpdir, "board_crop.svg")
+                        with open(_crop, "w", encoding="utf-8") as _f:
+                            _f.write(_svg)
+                        svg_path = _crop
+                        # keep the crop undistorted
+                        height = max(1, int(round(width * rh / rw)))
+
                 # --- Render to bytes (shared for both response modes) ---
                 board_dir = os.path.dirname(pcb_path)
                 board_name = os.path.splitext(os.path.basename(pcb_path))[0]
@@ -305,6 +348,81 @@ class BoardViewCommands:
                 "message": "Failed to get board 2D view",
                 "errorDetails": str(e),
             }
+
+    def get_board_3d_view(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Render the PCB in 3D to a PNG/JPG via ``kicad-cli pcb render``. Catches
+        component collisions, connector overhang and mechanical fit a flat 2D view
+        can't show. side: top/bottom/left/right/front/back; rotate 'X,Y,Z' (e.g.
+        '-45,0,45') for isometric; quality basic (fast) or high (raytraced)."""
+        import subprocess
+        import tempfile
+
+        try:
+            pcb_path = params.get("pcbPath")
+            if not pcb_path and self.board:
+                pcb_path = self.board.GetFileName()
+            if not pcb_path or not os.path.exists(pcb_path):
+                return {"success": False, "message": "pcbPath required",
+                        "errorDetails": f"Not found: {pcb_path!r}"}
+
+            fmt = params.get("format", "png")
+            if fmt not in ("png", "jpg"):
+                return {"success": False, "message": "Unsupported format",
+                        "errorDetails": "Use 'png' or 'jpg'"}
+            width = int(params.get("width", 1600))
+            height = int(params.get("height", 900))
+            side = params.get("side", "top")
+            quality = params.get("quality", "basic")
+            response_mode = params.get("responseMode", "inline")
+
+            kicad_cli = resolve_kicad_cli()
+            if not kicad_cli:
+                return {"success": False, "message": kicad_cli_not_found_message()}
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out = os.path.join(tmpdir, f"render.{fmt}")
+                cmd = [kicad_cli, "pcb", "render", "--output", out,
+                       "--width", str(width), "--height", str(height),
+                       "--side", side, "--quality", quality]
+                if params.get("perspective"):
+                    cmd.append("--perspective")
+                if params.get("floor"):
+                    cmd.append("--floor")
+                if params.get("rotate"):
+                    cmd += ["--rotate", str(params["rotate"])]
+                if params.get("zoom"):
+                    cmd += ["--zoom", str(params["zoom"])]
+                if params.get("background"):
+                    cmd += ["--background", str(params["background"])]
+                cmd.append(pcb_path)
+
+                try:
+                    result = subprocess.run(cmd, capture_output=True, text=True,
+                                            timeout=int(params.get("timeoutSec", 180)))
+                except subprocess.TimeoutExpired:
+                    return {"success": False, "message": "kicad-cli 3D render timed out",
+                            "errorDetails": "Try quality='basic' or a smaller image"}
+                if not os.path.exists(out):
+                    return {"success": False, "message": "kicad-cli 3D render failed",
+                            "errorDetails": (result.stderr or result.stdout).strip()[:500]}
+                with open(out, "rb") as f:
+                    image_bytes = f.read()
+
+            board_dir = os.path.dirname(pcb_path)
+            board_name = os.path.splitext(os.path.basename(pcb_path))[0]
+            if response_mode == "file":
+                output_path = os.path.join(board_dir, f"{board_name}_3d_{side}.{fmt}")
+                with open(output_path, "wb") as f:
+                    f.write(image_bytes)
+                return {"success": True, "format": fmt, "filePath": output_path,
+                        "message": f"3D view saved to {output_path}"}
+            return {"success": True, "format": fmt,
+                    "imageData": base64.b64encode(image_bytes).decode("utf-8")}
+
+        except Exception as e:
+            logger.error(f"get_board_3d_view failed: {e}")
+            return {"success": False, "message": "Failed to render 3D view",
+                    "errorDetails": str(e)}
 
     def _get_layer_type_name(self, type_id: int) -> str:
         """Convert KiCAD layer type constant to name"""
